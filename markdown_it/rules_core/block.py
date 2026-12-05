@@ -1,3 +1,4 @@
+from .. import section_references
 from ..token import Token
 from .state_core import StateCore
 
@@ -11,3 +12,5 @@ def block(state: StateCore) -> None:
         state.tokens.append(token)
     else:
         state.md.block.parse(state.src, state.md, state.env, state.tokens)
+    if state.md.options.get("section_references", False):
+        section_references.prepare_sections(state)

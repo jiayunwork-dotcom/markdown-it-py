@@ -116,6 +116,70 @@ Additionally `renderInline` runs the parser with all block syntax rules disabled
 md.renderInline("__*emphasise this*__")
 ```
 
+### Section references
+
+When Markdown files written by several authors are concatenated into one
+document, a reference-style link or image in one chapter may accidentally pick
+up the link or image destination defined in another chapter.
+The `section_references` option isolates reference definitions per section:
+a new section starts at every top-level second-level heading (any lines before
+the first such heading form a section of their own), and reference links and
+images only resolve against definitions from their own section.
+
+```{jupyter-execute}
+md = MarkdownIt("commonmark", {"section_references": True})
+text = (
+    "[intro]\n"
+    "\n"
+    "[intro]: /welcome\n"
+    "\n"
+    "## First chapter\n"
+    "\n"
+    "See the [intro] and [figure].\n"
+    "\n"
+    "[figure]: /first.png\n"
+    "\n"
+    "## Second chapter\n"
+    "\n"
+    "See the [figure].\n"
+    "\n"
+    "[figure]: /second.png\n"
+)
+md.render(text)
+```
+
+Both `parse` and `render` replace `env["section_references"]` with a review
+table of the whole document: the half-open line range of each section and
+every valid definition it contains (in order of appearance), with `selected`
+marking the definition that resolves each label within the section.
+
+```{jupyter-execute}
+from pprint import pprint
+env = {}
+md.parse(text, env)
+pprint(env["section_references"])
+```
+
+After reviewing the table, a single section can be published with
+`renderSection`, which renders exactly the HTML that the section has in the
+full-document render (references included), while `env` still receives the
+whole-document review table:
+
+```{jupyter-execute}
+first_chapter = env["section_references"][1]
+print(md.renderSection(text, first_chapter["start"], env))
+```
+
+`renderSection` raises a `ValueError` if the option is not enabled or `start`
+is not the first line of a section:
+
+```{jupyter-execute}
+try:
+    md.renderSection(text, 3)
+except ValueError as exc:
+    print(exc)
+```
+
 ### Typographic components
 
 The `smartquotes` and `replacements` components are intended to improve typography:

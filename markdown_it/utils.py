@@ -41,6 +41,17 @@ class OptionsType(TypedDict):
 
     This is a Python only option, and is intended for the use of round-trip parsing.
     """
+    section_references: NotRequired[bool]
+    """Isolate reference link/image definitions per section.
+
+    A new section starts at every top-level second-level heading (lines before
+    the first such heading form a section of their own). Reference links and
+    images only resolve against definitions from their own section, and
+    ``env["section_references"]`` receives a per-section review table of all
+    valid definitions. See also ``MarkdownIt.renderSection``.
+
+    This is a Python only option.
+    """
     tasklists: NotRequired[bool]
     """Enable GFM task list checkbox detection in list items."""
     alerts: NotRequired[bool]

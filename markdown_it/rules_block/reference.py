@@ -1,5 +1,6 @@
 import logging
 
+from .. import section_references
 from ..common.utils import charCodeAt, isSpace, normalizeReference
 from .state_block import StateBlock
 
@@ -157,7 +158,8 @@ def reference(state: StateBlock, startLine: int, _endLine: int, silent: bool) ->
     if silent:
         return True
 
-    if "references" not in state.env:
+    section_mode = bool(state.md.options.get("section_references", False))
+    if not section_mode and "references" not in state.env:
         state.env["references"] = {}
 
     state.line = nextLine
@@ -173,7 +175,14 @@ def reference(state: StateBlock, startLine: int, _endLine: int, silent: bool) ->
         }
         token.map = [startLine, state.line]
 
-    if label not in state.env["references"]:
+    if section_mode:
+        # With section_references enabled, every valid definition is collected
+        # for section-scoped resolution, instead of touching env["references"]
+        # and env["duplicate_refs"].
+        section_references.collect_definition(
+            state.env, label, href, title, startLine, state.line
+        )
+    elif label not in state.env["references"]:
         state.env["references"][label] = {
             "title": title,
             "href": href,

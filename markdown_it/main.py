@@ -4,7 +4,7 @@ from collections.abc import Callable, Generator, Iterable, Mapping, MutableMappi
 from contextlib import contextmanager
 from typing import Any, Literal, overload
 
-from . import helpers, presets
+from . import helpers, presets, section_references
 from .common import normalize_url, utils
 from .parser_block import ParserBlock
 from .parser_core import ParserCore
@@ -272,7 +272,17 @@ class MarkdownIt:
         if not isinstance(src, str):
             raise TypeError(f"Input data should be a string, not {type(src)}")
         state = StateCore(src, self, env)
-        self.core.process(state)
+        if self.options.get("section_references", False):
+            section_references.cleanup(env)
+            try:
+                self.core.process(state)
+                if section_references.SECTIONS_KEY not in env:
+                    # e.g. if the core "block" rule was disabled or replaced
+                    section_references.prepare_sections(state)
+            finally:
+                section_references.cleanup(env)
+        else:
+            self.core.process(state)
         return state.tokens
 
     def render(self, src: str, env: EnvType | None = None) -> Any:
@@ -288,6 +298,62 @@ class MarkdownIt:
         """
         env = {} if env is None else env
         return self.renderer.render(self.parse(src, env), self.options, env)
+
+    def renderSection(self, src: str, start: int, env: EnvType | None = None) -> Any:
+        """Render a single section of the source string to the output format.
+
+        :param src: source string
+        :param start: zero-based number of the first line of the section
+        :param env: environment sandbox
+        :returns: The output of the loaded renderer, for the tokens of the
+            section starting at line ``start``
+
+        Requires the ``section_references`` option to be enabled. The document
+        is parsed in full (exactly as with [[MarkdownIt.render]], so token line
+        numbers and reference resolution are unaffected), and ``env`` receives
+        the whole-document review table under ``env["section_references"]``,
+        but only the HTML of the requested section is produced. This allows a
+        document to be reviewed section by section and then published one
+        section at a time::
+
+            md = MarkdownIt("commonmark", {"section_references": True})
+            env = {}
+            md.parse(text, env)  # review env["section_references"]
+            html = md.renderSection(text, env["section_references"][0]["start"], env)
+
+        :raises ValueError: if the ``section_references`` option is not
+            enabled, if ``start`` is a boolean or not an integer, or if no
+            section starts at line ``start`` (``env`` is left unchanged).
+        """
+        if not self.options.get("section_references", False):
+            raise ValueError("renderSection requires the 'section_references' option")
+        if isinstance(start, bool) or not isinstance(start, int):
+            raise ValueError(f"start should be an integer line number, not {start!r}")
+        env = {} if env is None else env
+        if not isinstance(env, MutableMapping):
+            raise TypeError(f"Input data should be a MutableMapping, not {type(env)}")
+        if not isinstance(src, str):
+            raise TypeError(f"Input data should be a string, not {type(src)}")
+        # Parse with a scratch env, so that a failed lookup leaves `env`
+        # untouched, then publish the whole-document review table to `env`.
+        parse_env: EnvType = {}
+        tokens = self.parse(src, parse_env)
+        sections = parse_env.get(section_references.SECTIONS_KEY) or []
+        section = next((s for s in sections if s["start"] == start), None)
+        if section is None:
+            raise ValueError(f"No section starts at line {start}")
+        env.update(parse_env)
+        # Keep the tokens of the requested section. Closing tokens carry no
+        # line map, so they inherit the position of the last mapped token
+        # (a top-level block never spans a section boundary).
+        section_tokens: list[Token] = []
+        line: int | None = None
+        for token in tokens:
+            if token.map is not None:
+                line = token.map[0]
+            if line is not None and section["start"] <= line < section["end"]:
+                section_tokens.append(token)
+        return self.renderer.render(section_tokens, self.options, env)
 
     def parseInline(self, src: str, env: EnvType | None = None) -> list[Token]:
         """The same as [[MarkdownIt.parse]] but skip all block rules.
@@ -306,7 +372,14 @@ class MarkdownIt:
             raise TypeError(f"Input data should be a string, not {type(src)}")
         state = StateCore(src, self, env)
         state.inlineMode = True
-        self.core.process(state)
+        if self.options.get("section_references", False):
+            section_references.cleanup(env)
+            try:
+                self.core.process(state)
+            finally:
+                section_references.cleanup(env)
+        else:
+            self.core.process(state)
         return state.tokens
 
     def renderInline(self, src: str, env: EnvType | None = None) -> Any:

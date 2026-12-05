@@ -1,6 +1,7 @@
 # Process ![image](<src> "title")
 from __future__ import annotations
 
+from .. import section_references
 from ..common.utils import isStrSpace, normalizeReference
 from ..token import Token
 from .state_inline import StateInline
@@ -91,7 +92,8 @@ def image(state: StateInline, silent: bool) -> bool:
         #
         # Link reference
         #
-        if "references" not in state.env:
+        references = section_references.get_references(state)
+        if references is None:
             return False
 
         # /* [ */
@@ -113,7 +115,7 @@ def image(state: StateInline, silent: bool) -> bool:
 
         label = normalizeReference(label)
 
-        ref = state.env["references"].get(label, None)
+        ref = references.get(label, None)
         if not ref:
             state.pos = oldPos
             return False

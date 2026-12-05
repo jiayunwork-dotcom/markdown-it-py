@@ -1,5 +1,6 @@
 # Process [link](<to> "stuff")
 
+from .. import section_references
 from ..common.utils import isStrSpace, normalizeReference
 from .state_inline import StateInline
 
@@ -90,7 +91,8 @@ def link(state: StateInline, silent: bool) -> bool:
         #
         # Link reference
         #
-        if "references" not in state.env:
+        references = section_references.get_references(state)
+        if references is None:
             return False
 
         if pos < maximum and state.src[pos] == "[":
@@ -112,7 +114,7 @@ def link(state: StateInline, silent: bool) -> bool:
 
         label = normalizeReference(label)
 
-        ref = state.env["references"].get(label, None)
+        ref = references.get(label, None)
         if not ref:
             state.pos = oldPos
             return False
