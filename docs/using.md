@@ -180,6 +180,114 @@ except ValueError as exc:
     print(exc)
 ```
 
+### Publish policy and review
+
+For manuscripts that must be checked before they go out (for example a
+moderation queue or a release pipeline), `MarkdownIt` provides a two-phase
+review/publish workflow with a versioned **publish policy**. The policy
+starts at version `0` with raw HTML and the highlight callback both turned
+off, regardless of the preset's own `html` option:
+
+```{jupyter-execute}
+from markdown_it import MarkdownIt
+
+pub_md = MarkdownIt("commonmark")
+fence = "`" * 3  # the Markdown code-fence marker
+manuscript = (
+    "# Release notes\n"
+    "\n"
+    "Raw HTML is <strong>escaped</strong> by the default policy.\n"
+    "\n"
+    f"{fence}python\n"
+    'print("hello")\n'
+    f"{fence}\n"
+)
+
+review = pub_md.review_for_publish(manuscript)
+print("review revision:", review.revision)
+print("token types:", [token.type for token in review.tokens])
+print(pub_md.publish_review(review))
+```
+
+`review.revision` is the policy version active when the review started and
+`review.tokens` is the token stream parsed under that version's `html`
+switch (block-level and inline HTML use the same rules as the instance's
+`html` option). The token list is an isolated copy: editing it, or any token
+and its child tokens, cannot change the HTML that `publish_review` produces.
+
+`publish_review` renders the reviewed tokens directly — the source is not
+parsed again — and each review can be delivered exactly once:
+
+```{jupyter-execute}
+try:
+    pub_md.publish_review(review)
+except ValueError as exc:
+    print("second delivery rejected:", exc)
+```
+
+To change the policy, call `set_publish_policy(expected, *, html, highlight)`.
+`expected` is the version the caller believes is current (a non-boolean
+integer); it must match the current version. On success the version is
+incremented and returned, **even if both switches are unchanged**. Invalid
+argument types or a stale `expected` raise `ValueError` and leave the policy
+untouched:
+
+```{jupyter-execute}
+new_version = pub_md.set_publish_policy(0, html=True, highlight=False)
+print("new policy version:", new_version)
+
+try:
+    pub_md.set_publish_policy(0, html=False, highlight=False)
+except ValueError as exc:
+    print("stale version rejected:", exc)
+```
+
+Every policy change supersedes older reviews. A review captured under an
+older revision can no longer be published after the policy moves on — this
+holds even if rendering had already finished when the policy was tightened.
+A fresh review under the new policy then parses and publishes with the new
+switches:
+
+```{jupyter-execute}
+tight_md = MarkdownIt()
+old_review = tight_md.review_for_publish("<b>trusted?</b>\n")
+tight_md.set_publish_policy(0, html=True, highlight=False)  # version 1
+try:
+    tight_md.publish_review(old_review)
+except ValueError as exc:
+    print("expired review rejected:", exc)
+
+new_review = tight_md.review_for_publish("<b>trusted?</b>\n")
+print("new review revision:", new_review.revision)
+print(tight_md.publish_review(new_review))
+```
+
+When the policy's `highlight` switch is on, `publish_review` uses the
+highlight callback configured on the instance (the same `highlight` option
+used by `render`); when it is off, fenced code is escaped with the library's
+default rules and the callback is never called:
+
+```{jupyter-execute}
+def highlight(code, lang, attrs):
+    return f'<span class="code-{lang}">{code}</span>'
+
+hl_md = MarkdownIt("commonmark", {"highlight": highlight})
+hl_md.set_publish_policy(0, html=False, highlight=True)
+hl_review = hl_md.review_for_publish("```python\nprint('hi')\n```\n")
+print(hl_md.publish_review(hl_review))
+```
+
+Reviews created by another `MarkdownIt` instance, reviews that have already
+been delivered, and reviews whose policy revision is no longer current all
+raise `ValueError`. The workflow is thread-safe: the policy lock is held only
+for the short version/delivery checks, never while rendering, so a blocking
+highlight callback cannot prevent a policy update; concurrent calls with the
+same review have exactly one winner that receives the HTML. If the highlight
+callback raises, the exception propagates unchanged, the review stays
+undelivered, and `publish_review` can be called again after the callback is
+fixed. The ordinary `parse`, `render` and `renderSection` methods are
+unaffected and always use the instance's original configuration.
+
 ### Typographic components
 
 The `smartquotes` and `replacements` components are intended to improve typography:

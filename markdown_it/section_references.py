@@ -15,13 +15,13 @@ and :meth:`markdown_it.main.MarkdownIt.renderSection`.
 from __future__ import annotations
 
 from bisect import bisect_right
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from ..ruler import StateBase
-    from ..rules_core.state_core import StateCore
-    from ..token import Token
-    from ..utils import EnvType
+    from .ruler import StateBase
+    from .rules_core.state_core import StateCore
+    from .token import Token
+    from .utils import EnvType
 
 #: Public env key holding the per-section review table.
 SECTIONS_KEY = "section_references"
@@ -136,8 +136,8 @@ def activate_section(env: EnvType, token: Token) -> None:
 def get_references(state: StateBase) -> dict[str, Any] | None:
     """Return the reference map that link/image rules should resolve against."""
     if state.md.options.get("section_references", False):
-        return state.env.get(_ACTIVE_KEY)
-    return state.env.get("references")
+        return cast("dict[str, Any] | None", state.env.get(_ACTIVE_KEY))
+    return cast("dict[str, Any] | None", state.env.get("references"))
 
 
 def collect_definition(

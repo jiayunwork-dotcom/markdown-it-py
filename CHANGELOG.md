@@ -1,5 +1,11 @@
 # Change Log
 
+## Unreleased
+
+### ✨ New
+
+* ✨ Add a versioned publish-policy workflow to `MarkdownIt`: `set_publish_policy(expected, *, html, highlight)` manages monotonic policy revisions (starting at version `0` with raw HTML and highlighting off), `review_for_publish(text)` returns an isolated `PublishReview` snapshot (`review.revision` / `review.tokens`) parsed under that revision's `html` switch, and `publish_review(review)` renders the reviewed tokens without re-parsing, gating the highlight callback on the review's policy. Reviews from other instances, delivered reviews and stale revisions raise `ValueError`; publication is concurrency-safe with at most one delivery per review, policy updates remain possible while a highlight callback blocks, and a policy change during rendering invalidates the finished render. The existing `parse`, `render` and `renderSection` behaviour is unchanged.
+
 ## 4.3.0 - 2026-11-10
 
 This release fixes two quadratic-time parsing paths that let crafted input stall rendering for minutes (security),

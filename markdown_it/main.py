@@ -2,13 +2,21 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Iterable, Mapping, MutableMapping
 from contextlib import contextmanager
-from typing import Any, Literal, overload
+import copy
+import threading
+from typing import Any, Literal, cast, overload
 
 from . import helpers, presets, section_references
 from .common import normalize_url, utils
 from .parser_block import ParserBlock
 from .parser_core import ParserCore
 from .parser_inline import ParserInline
+from .publish import (
+    STATE_AVAILABLE,
+    STATE_DELIVERED,
+    STATE_IN_FLIGHT,
+    PublishReview,
+)
 from .renderer import RendererHTML, RendererProtocol
 from .rules_core.state_core import StateCore
 from .token import Token
@@ -64,6 +72,17 @@ class MarkdownIt:
                 "\n(Perhaps you intended this to be the renderer_cls?)"
             )
         self.configure(config, options_update=options_update)
+
+        # Versioned publish policy and the review/publish workflow.
+        # The lock guards the policy version and switches together with the
+        # per-review delivery state. It is never held while rendering, so a
+        # blocked highlight callback cannot delay a policy update.
+        self._publish_lock = threading.Lock()
+        # The initial policy is version 0 with raw HTML and highlighting off,
+        # independently of the parser preset's own ``html`` option.
+        self._publish_revision = 0
+        self._publish_html = False
+        self._publish_highlight = False
 
     def __repr__(self) -> str:
         return f"{self.__class__.__module__}.{self.__class__.__name__}()"
@@ -354,6 +373,206 @@ class MarkdownIt:
             if line is not None and section["start"] <= line < section["end"]:
                 section_tokens.append(token)
         return self.renderer.render(section_tokens, self.options, env)
+
+    def set_publish_policy(self, expected: int, *, html: bool, highlight: bool) -> int:
+        """Replace the publish policy and advance its version.
+
+        The policy starts at version ``0`` with both raw HTML (block and
+        inline) and the highlight callback disabled. Each successful call
+        increments the version by one and returns the new version, even if
+        both switches keep their previous values.
+
+        :param expected: the policy version the caller expects to be
+            current. It must equal the current version and must be a
+            non-boolean integer (``bool`` is rejected even though it is an
+            ``int`` subclass).
+        :param html: whether ``review_for_publish`` parses block-level and
+            inline raw HTML, using the same rules as the instance's ``html``
+            option.
+        :param highlight: whether ``publish_review`` uses the instance
+            configured highlight callback. When ``False``, fenced code is
+            escaped with the library's default rules and the callback is not
+            called.
+        :return: the new policy version.
+        :raises ValueError: if an argument has the wrong type or ``expected``
+            is not the current version. The policy (version and switches) is
+            left unchanged.
+        """
+        if isinstance(expected, bool) or not isinstance(expected, int):
+            raise ValueError(
+                "set_publish_policy: 'expected' must be a non-boolean integer "
+                f"version, got {expected!r}"
+            )
+        if not isinstance(html, bool) or not isinstance(highlight, bool):
+            raise ValueError(
+                "set_publish_policy: 'html' and 'highlight' must be booleans, "
+                f"got html={html!r}, highlight={highlight!r}"
+            )
+
+        with self._publish_lock:
+            if expected != self._publish_revision:
+                raise ValueError(
+                    "set_publish_policy: expected policy version "
+                    f"{expected} does not match the current version "
+                    f"{self._publish_revision}"
+                )
+            self._publish_html = html
+            self._publish_highlight = highlight
+            self._publish_revision += 1
+            return self._publish_revision
+
+    def review_for_publish(self, src: str) -> PublishReview:
+        """Parse ``src`` into a review snapshot under the current policy.
+
+        ``review.revision`` is the policy version active when the call
+        starts, and ``review.tokens`` is the token list parsed under that
+        version's policy: block-level and inline raw HTML are parsed
+        according to that version's ``html`` switch through the very same
+        rules as the instance's ``html`` option. The highlight switch only
+        affects rendering and therefore does not change the tokens.
+
+        The returned token list is an isolated copy: mutating the list or
+        any token in it, including nested child tokens, cannot change the
+        HTML later produced by
+        :meth:`markdown_it.main.MarkdownIt.publish_review`.
+
+        :param src: the Markdown source to review.
+        :return: a :class:`~markdown_it.publish.PublishReview` bound to this
+            instance and policy revision.
+        :raises TypeError: if ``src`` is not a string.
+        """
+        if not isinstance(src, str):
+            raise TypeError(f"Input data should be a string, not {type(src)}")
+
+        # Capture a consistent snapshot of the policy at call start.
+        with self._publish_lock:
+            revision = self._publish_revision
+            html_enabled = self._publish_html
+            highlight_enabled = self._publish_highlight
+
+        # Parse through a shallow copy that carries an options view with the
+        # policy's html switch. The instance's own options are never mutated,
+        # so parse/render/renderSection keep running with the original
+        # configuration. Rules, rulers, plugins and the renderer are shared.
+        reviewer = copy.copy(self)
+        policy_options = OptionsDict(cast(OptionsType, dict(self.options)))
+        policy_options["html"] = html_enabled
+        reviewer.options = policy_options
+        parsed_tokens = reviewer.parse(src)
+
+        # The public list is a copy the caller may freely mutate; the pristine
+        # parse tree is retained privately as the source of publication.
+        return PublishReview(
+            owner=self,
+            revision=revision,
+            html_enabled=html_enabled,
+            highlight_enabled=highlight_enabled,
+            tokens=copy.deepcopy(parsed_tokens),
+            frozen_tokens=parsed_tokens,
+        )
+
+    def publish_review(self, review: PublishReview) -> Any:
+        """Render a reviewed snapshot to HTML without re-parsing it.
+
+        The tokens captured by :meth:`review_for_publish` are rendered as
+        reviewed. When the review's policy had highlighting enabled, the
+        highlight callback currently configured on this instance is used;
+        otherwise the library's default escaping rules are used for fenced
+        code and the callback is skipped.
+
+        A review can only be published by the instance that created it, at
+        most once, and only while its policy revision is current. The
+        revision is re-checked when rendering completes as well as when the
+        call starts, so a policy update that lands while rendering (for
+        example inside a blocking highlight callback) invalidates the review
+        even if rendering finished normally. Concurrent calls with the same
+        review have exactly one winner that receives the HTML.
+
+        If the highlight callback raises, the exception is propagated
+        unchanged; the policy is not modified and the review is not marked
+        delivered, so the call can be retried.
+
+        :param review: a :class:`~markdown_it.publish.PublishReview`
+            returned by this instance.
+        :return: the rendered output of the loaded HTML renderer (a string
+            for the default :class:`~markdown_it.renderer.RendererHTML`).
+        :raises TypeError: if ``review`` is not a :class:`PublishReview`.
+        :raises ValueError: if the review belongs to another instance, has
+            already been delivered, is currently being published, or its
+            policy revision is expired.
+        """
+        if not isinstance(review, PublishReview):
+            raise TypeError(
+                "publish_review expects a PublishReview returned by "
+                "MarkdownIt.review_for_publish"
+            )
+
+        with self._publish_lock:
+            if review._owner is not self:
+                raise ValueError(
+                    "publish_review: this review was created by a different "
+                    "MarkdownIt instance"
+                )
+            if review._state == STATE_DELIVERED:
+                raise ValueError(
+                    "publish_review: this review has already been delivered"
+                )
+            if review._state == STATE_IN_FLIGHT:
+                raise ValueError(
+                    "publish_review: this review is already being published"
+                )
+            if review.revision != self._publish_revision:
+                raise ValueError(
+                    f"publish_review: review revision {review.revision} is "
+                    f"expired; current publish policy version is "
+                    f"{self._publish_revision}"
+                )
+            review._state = STATE_IN_FLIGHT
+
+        # Render a fresh deep copy of the frozen snapshot on every attempt:
+        # this keeps caller mutations of review.tokens out and also isolates
+        # the render itself (some render rules, e.g. the image rule, fill in
+        # token attributes) from retries.
+        try:
+            render_tokens = copy.deepcopy(review._frozen_tokens)
+
+            # Render options follow the instance configuration at publish time;
+            # only the policy-gated switches are overridden.
+            render_options = OptionsDict(cast(OptionsType, dict(self.options)))
+            render_options["html"] = review._html_enabled
+            if review._highlight_enabled:
+                render_options["highlight"] = self.options["highlight"]
+            else:
+                render_options["highlight"] = None
+
+            html = self.renderer.render(render_tokens, render_options, {})
+        except Exception:
+            # Release the claim so the undelivered review can be retried;
+            # the original exception is propagated unchanged.
+            with self._publish_lock:
+                if review._state == STATE_IN_FLIGHT:
+                    review._state = STATE_AVAILABLE
+            raise
+
+        with self._publish_lock:
+            if review._state != STATE_IN_FLIGHT:
+                raise ValueError(
+                    "publish_review: inconsistent delivery state for review "
+                    f"revision {review.revision}"
+                )
+            if review.revision != self._publish_revision:
+                # Linearization point: the policy update acquired the lock
+                # first, so this review is stale despite rendering finishing.
+                review._state = STATE_AVAILABLE
+                raise ValueError(
+                    "publish_review: the publish policy changed while the "
+                    f"review was being rendered (review revision "
+                    f"{review.revision}, current version "
+                    f"{self._publish_revision}); re-review required"
+                )
+            review._state = STATE_DELIVERED
+
+        return html
 
     def parseInline(self, src: str, env: EnvType | None = None) -> list[Token]:
         """The same as [[MarkdownIt.parse]] but skip all block rules.
