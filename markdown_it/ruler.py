@@ -18,9 +18,10 @@ rules control use [[MarkdownIt.disable]], [[MarkdownIt.enable]] and
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Generic, TypedDict, TypeVar
+import threading
+from typing import TYPE_CHECKING, Generic, TypedDict, TypeVar, cast
 import warnings
 
 from .utils import EnvType
@@ -72,6 +73,23 @@ class Rule(Generic[RuleFuncTv]):
     alt: list[str]
 
 
+@dataclass(slots=True)
+class _RuleLayer(Generic[RuleFuncTv]):
+    """A thread-local view of which rules are enabled.
+
+    Each layer stores one enabled flag per entry in the owning
+    :class:`Ruler`'s rule list (in the same order) and its own compiled
+    chain cache.  ``enable``/``disable``/``enableOnly`` while a layer is
+    on top only mutate these flags, so the shared ``Rule.enabled`` state
+    (and the shared cache) is left untouched.  Layers form a per-thread
+    stack: a pushed layer inherits the flags visible in the layer below,
+    and popping restores that view.
+    """
+
+    enabled: list[bool]
+    cache: dict[str, list[RuleFuncTv]] | None = None
+
+
 class Ruler(Generic[RuleFuncTv]):
     def __init__(self) -> None:
         # List of added rules.
@@ -80,6 +98,48 @@ class Ruler(Generic[RuleFuncTv]):
         # First level - chain name, '' for default.
         # Second level - diginal anchor for fast filtering by charcodes.
         self.__cache__: dict[str, list[RuleFuncTv]] | None = None
+        # Per-thread stacks of isolated rule layers.  Each thread that enters
+        # ``MarkdownIt.reset_rules(isolated=True)`` (or a nested
+        # ``reset_rules()`` inside one) gets its own stack here.
+        self._thread_local = threading.local()
+
+    def _layer_stack(self) -> list[_RuleLayer[RuleFuncTv]]:
+        """Return the current thread's isolation stack, creating it lazily."""
+        stack = cast(
+            "list[_RuleLayer[RuleFuncTv]] | None",
+            getattr(self._thread_local, "layers", None),
+        )
+        if stack is None:
+            stack = []
+            self._thread_local.layers = stack
+        return stack
+
+    def _current_layer(self) -> _RuleLayer[RuleFuncTv] | None:
+        """Return the top isolation layer for the current thread, if any."""
+        stack = cast(
+            "list[_RuleLayer[RuleFuncTv]] | None",
+            getattr(self._thread_local, "layers", None),
+        )
+        if not stack:
+            return None
+        return stack[-1]
+
+    def _push_layer(self) -> None:
+        """Push an isolation layer inheriting the currently visible flags."""
+        stack = self._layer_stack()
+        if stack:
+            enabled = list(stack[-1].enabled)
+        else:
+            enabled = [rule.enabled for rule in self.__rules__]
+        stack.append(_RuleLayer(enabled=enabled))
+
+    def _pop_layer(self) -> None:
+        """Pop the top isolation layer for the current thread."""
+        self._layer_stack().pop()
+
+    def _is_isolated(self) -> bool:
+        """Whether the current thread has an active isolation layer."""
+        return bool(getattr(self._thread_local, "layers", None))
 
     def __find__(self, name: str) -> int:
         """Find rule index by name"""
@@ -88,24 +148,30 @@ class Ruler(Generic[RuleFuncTv]):
                 return i
         return -1
 
-    def __compile__(self) -> None:
-        """Build rules lookup cache"""
+    def _compile_cache(
+        self, is_enabled: Callable[[int, Rule[RuleFuncTv]], bool]
+    ) -> dict[str, list[RuleFuncTv]]:
+        """Build chain lookup caches using the supplied enabled predicate."""
         chains = {""}
         # collect unique names
-        for rule in self.__rules__:
-            if not rule.enabled:
-                continue
-            for name in rule.alt:
-                chains.add(name)
-        self.__cache__ = {}
+        for index, rule in enumerate(self.__rules__):
+            if is_enabled(index, rule):
+                for name in rule.alt:
+                    chains.add(name)
+        cache: dict[str, list[RuleFuncTv]] = {}
         for chain in chains:
-            self.__cache__[chain] = []
-            for rule in self.__rules__:
-                if not rule.enabled:
+            cache[chain] = []
+            for index, rule in enumerate(self.__rules__):
+                if not is_enabled(index, rule):
                     continue
                 if chain and (chain not in rule.alt):
                     continue
-                self.__cache__[chain].append(rule.fn)
+                cache[chain].append(rule.fn)
+        return cache
+
+    def __compile__(self) -> None:
+        """Build rules lookup cache"""
+        self.__cache__ = self._compile_cache(lambda _index, rule: rule.enabled)
 
     def at(
         self, ruleName: str, fn: RuleFuncTv, options: RuleOptionsType | None = None
@@ -202,6 +268,7 @@ class Ruler(Generic[RuleFuncTv]):
         if isinstance(names, str):
             names = [names]
         result: list[str] = []
+        layer = self._current_layer()
         try:
             for name in names:
                 idx = self.__find__(name)
@@ -209,10 +276,16 @@ class Ruler(Generic[RuleFuncTv]):
                     continue
                 if (idx < 0) and not ignoreInvalid:
                     raise KeyError(f"Rules manager: invalid rule name {name}")
-                self.__rules__[idx].enabled = True
+                if layer is None:
+                    self.__rules__[idx].enabled = True
+                else:
+                    layer.enabled[idx] = True
                 result.append(name)
         finally:
-            self.__cache__ = None
+            if layer is None:
+                self.__cache__ = None
+            else:
+                layer.cache = None
         return result
 
     def enableOnly(
@@ -228,8 +301,13 @@ class Ruler(Generic[RuleFuncTv]):
         """
         if isinstance(names, str):
             names = [names]
-        for rule in self.__rules__:
-            rule.enabled = False
+        layer = self._current_layer()
+        if layer is None:
+            for rule in self.__rules__:
+                rule.enabled = False
+        else:
+            for index in range(len(layer.enabled)):
+                layer.enabled[index] = False
         return self.enable(names, ignoreInvalid)
 
     def disable(
@@ -246,6 +324,7 @@ class Ruler(Generic[RuleFuncTv]):
         if isinstance(names, str):
             names = [names]
         result = []
+        layer = self._current_layer()
         try:
             for name in names:
                 idx = self.__find__(name)
@@ -253,10 +332,16 @@ class Ruler(Generic[RuleFuncTv]):
                     continue
                 if (idx < 0) and not ignoreInvalid:
                     raise KeyError(f"Rules manager: invalid rule name {name}")
-                self.__rules__[idx].enabled = False
+                if layer is None:
+                    self.__rules__[idx].enabled = False
+                else:
+                    layer.enabled[idx] = False
                 result.append(name)
         finally:
-            self.__cache__ = None
+            if layer is None:
+                self.__cache__ = None
+            else:
+                layer.cache = None
         return result
 
     def getRules(self, chainName: str = "") -> list[RuleFuncTv]:
@@ -266,17 +351,36 @@ class Ruler(Generic[RuleFuncTv]):
         Default chain name is `''` (empty string). It can't be skipped.
         That's done intentionally, to keep signature monomorphic for high speed.
 
+        When the calling thread has an active isolation layer (see
+        `MarkdownIt.reset_rules(isolated=True)`), the chain is compiled from
+        that thread's layer flags and cached per layer; otherwise the shared
+        ruler cache is used.
         """
-        if self.__cache__ is None:
-            self.__compile__()
-            assert self.__cache__ is not None
-        # Chain can be empty, if rules disabled. But we still have to return Array.
-        return self.__cache__.get(chainName, []) or []
+        layer = self._current_layer()
+        if layer is None:
+            if self.__cache__ is None:
+                self.__compile__()
+                assert self.__cache__ is not None
+            # Chain can be empty, if rules disabled. But we still have to return Array.
+            return self.__cache__.get(chainName, []) or []
+
+        cache = layer.cache
+        if cache is None:
+            cache = self._compile_cache(lambda index, _rule: layer.enabled[index])
+            layer.cache = cache
+        return cache.get(chainName, []) or []
 
     def get_all_rules(self) -> list[str]:
         """Return all available rule names."""
         return [r.name for r in self.__rules__]
 
     def get_active_rules(self) -> list[str]:
-        """Return the active rule names."""
-        return [r.name for r in self.__rules__ if r.enabled]
+        """Return the active rule names in the current thread's rule view."""
+        layer = self._current_layer()
+        if layer is None:
+            return [r.name for r in self.__rules__ if r.enabled]
+        return [
+            rule.name
+            for index, rule in enumerate(self.__rules__)
+            if layer.enabled[index]
+        ]

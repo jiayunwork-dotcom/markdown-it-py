@@ -110,6 +110,82 @@ with md.reset_rules():
 md.render("__*emphasise this*__")
 ```
 
+#### Sharing one parser between threads
+
+A `MarkdownIt` instance is safe to parse with from multiple threads: each
+parse builds its own state objects.  Rule configuration, however, is shared.
+The plain `with md.reset_rules():` block snapshots and restores the **global**
+rule lists, so a temporary `md.disable(...)` inside it is visible to every
+other thread using the same parser while the block is active, and (like the
+original implementation) the restore is skipped if the block raises.
+
+When several threads share one parser and each needs its own temporary rule
+set, pass `isolated=True`:
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+
+from markdown_it import MarkdownIt
+
+md = MarkdownIt()  # the default preset keeps raw HTML rules enabled
+
+
+def render_without_raw_html(text: str) -> str:
+    # The snapshot taken on entry and every enable/disable inside the block
+    # are private to this thread's layer.
+    with md.reset_rules(isolated=True):
+        md.disable(["html_block", "html_inline"])
+        return md.render(text)
+
+
+# The main thread still sees raw HTML ...
+assert md.render("<div>hello</div>\n") == "<div>hello</div>\n"
+
+# ... while worker threads each get the HTML-escaped view, concurrently.
+def worker(text: str) -> str:
+    return render_without_raw_html(text)
+
+
+with ThreadPoolExecutor() as pool:
+    results = list(pool.map(worker, ["<div>a</div>\n", "<div>b</div>\n"]))
+
+assert results == [
+    "<p>&lt;div&gt;a&lt;/div&gt;</p>\n",
+    "<p>&lt;div&gt;b&lt;/div&gt;</p>\n",
+]
+
+# After the block exits the shared parser has its original rules again,
+# and other threads were never affected.
+assert md.render("<div>hello</div>\n") == "<div>hello</div>\n"
+```
+
+The isolation follows the whole rule pipeline for the current thread:
+
+- On entering an isolated block the rules visible in that thread are
+  snapshotted (the global rules, or the outer layer's rules when nested).
+- `md.enable(names)` and `md.disable(names)` inside the block change only
+  that thread's layer; `md.get_active_rules()` reports the layer's
+  `core`, `block`, `inline` and `inline2` lists.
+- `md.parse` and `md.parseInline` run their chains from the layer, including
+  the block alias chains that decide where paragraphs end (for example the
+  `paragraph` chain used by `heading`, `html_block` and friends) and the
+  `inline2` chain that finishes emphasis/delimiter pairs.
+- Rule order and rule callbacks are unchanged, and a callback's
+  `state.md` is still the same `MarkdownIt`.
+- Layers nest per thread: opening another `reset_rules()` block (with or
+  without `isolated=True`) inside an isolated block takes over the outer
+  layer's rules and returns to it on exit.  Restore happens on both normal
+  exit and exceptions, and the exception is re-raised.
+- Threads that never enter an isolated block keep using the global rules.
+  Global enable/disable changes made by such a thread do not alter layers
+  already open in other threads; once a thread leaves its outermost layer it
+  immediately sees the latest global rules.  Different `MarkdownIt`
+  instances keep independent layers.
+
+Outside an isolation block, `md.reset_rules()` and
+`md.reset_rules(isolated=False)` keep the original global snapshot/restore
+behaviour.
+
 Additionally `renderInline` runs the parser with all block syntax rules disabled.
 
 ```{jupyter-execute}

@@ -211,8 +211,63 @@ class MarkdownIt:
         return self
 
     @contextmanager
-    def reset_rules(self) -> Generator[None, None, None]:
-        """A context manager, that will reset the current enabled rules on exit."""
+    def reset_rules(self, isolated: bool = False) -> Generator[None, None, None]:
+        """Temporarily change the enabled rules, restoring them on exit.
+
+        By default (``isolated=False``, and outside an isolation block) this
+        keeps the historical behaviour: the currently active rule names are
+        snapshotted and the global rulers are restored with ``enableOnly``
+        when the block exits normally.  The changes are visible to every
+        thread sharing this ``MarkdownIt`` instance.
+
+        Pass ``isolated=True`` to keep the temporary changes private to the
+        current thread: on entry a thread-local layer is taken over from the
+        rules currently visible in this thread (the global rules when no
+        layer is active yet), and ``enable``/``disable`` calls inside the
+        block only mutate that layer.  All four chains (``core``, ``block``,
+        ``inline`` and ``inline2``), including the block alias chains used to
+        find paragraph ends and the inline delimiter post-processing chain,
+        are compiled from this layer.  The layer is popped on both normal
+        exit and exception (the exception is re-raised), so the outer view
+        is always restored.
+
+        Isolation layers nest per thread: a second ``reset_rules`` block
+        (with or without ``isolated=True``) opened inside an isolation block
+        snapshots the outer layer's current rules and returns to the outer
+        layer on exit.  Threads that never enter an isolation block keep
+        using the global rulers; global rule changes they make do not affect
+        layers already open in other threads, and once the outermost layer
+        of a thread is popped that thread sees the latest global rules.
+
+        Example::
+
+            md = MarkdownIt()
+            with md.reset_rules(isolated=True):
+                md.disable(["html_block", "html_inline"])
+                md.render("<div>raw HTML</div>")
+            # here the shared parser has its original rules again,
+            # and other threads were never affected
+        """
+        rulers = (
+            self.core.ruler,
+            self.block.ruler,
+            self.inline.ruler,
+            self.inline.ruler2,
+        )
+
+        if isolated or any(ruler._is_isolated() for ruler in rulers):
+            # Thread-local nested layer: snapshot the visible rules for this
+            # thread and route all enable/disable/getRules calls through it.
+            for ruler in rulers:
+                ruler._push_layer()
+            try:
+                yield
+            finally:
+                for ruler in reversed(rulers):
+                    ruler._pop_layer()
+            return
+
+        # Legacy global snapshot/restore behaviour.
         chain_rules = self.get_active_rules()
         yield
         for chain, rules in chain_rules.items():

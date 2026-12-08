@@ -1,5 +1,11 @@
 # Change Log
 
+## Unreleased
+
+### ✨ New
+
+* ✨ Add `isolated=True` to `MarkdownIt.reset_rules()`, so temporary `enable`/`disable` changes stay in the calling thread's own rule layer instead of being shared by every thread using the same `MarkdownIt`. Layers snapshot the rules visible on entry, cover all four chains (`core`, `block`, `inline`, `inline2`) including the block paragraph-terminator alias chains and the inline delimiter post-processing chain, nest per thread (a nested `reset_rules()` or `reset_rules(isolated=False)` inside an isolated block opens another layer), and are restored on both normal exit and exceptions. The default `reset_rules()` / `reset_rules(isolated=False)` outside an isolation block keeps the original global snapshot/restore behaviour.
+
 ## 4.3.0 - 2026-11-10
 
 This release fixes two quadratic-time parsing paths that let crafted input stall rendering for minutes (security),
